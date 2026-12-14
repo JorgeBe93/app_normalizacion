@@ -11,11 +11,15 @@ Algoritmos implementados:
 """
 
 import io
+import os
+import html
 import time
 import zipfile
+import tempfile
 import numpy as np
 import streamlit as st
 from PIL import Image
+from scipy.stats import rankdata
 from skimage.color import rgb2lab, deltaE_ciede2000
 from skimage.metrics import structural_similarity
 
@@ -40,8 +44,28 @@ MUTED       = "#5a5a7a"
 RED_WARN    = "#c0392b"
 ORANGE      = "#e67e22"
 
+# Lado mayor (px) de las vistas previas que se muestran en pantalla.
+# Las descargas conservan siempre la resolución original.
+PREVIEW_MAX = 768
+
+# Cantidad de algoritmos destacados con estrella
+N_DESTACADOS = 2
+
+
+def md(contenido: str) -> None:
+    """
+    Renderiza HTML con st.markdown.
+
+    Quita la sangría y las líneas vacías: si no, Markdown interpreta las
+    líneas con 4+ espacios que siguen a una línea en blanco como un bloque
+    de código y las muestra como texto literal (p. ej. '</span></div>').
+    """
+    limpio = "\n".join(l.strip() for l in contenido.splitlines() if l.strip())
+    st.markdown(limpio, unsafe_allow_html=True)
+
+
 # ── Estilos globales ─────────────────────────────────────────────────────────
-st.markdown(f"""
+md(f"""
 <style>
     /* Fondo general blanco */
     .stApp, .main, section.main > div {{
@@ -158,25 +182,70 @@ st.markdown(f"""
     tbody tr:last-child td {{ border-bottom: none !important; }}
     tbody tr:nth-child(even) td {{ background: {LILA_LIGHT} !important; }}
 </style>
-""", unsafe_allow_html=True)
+""")
 
 
 # ── Funciones de métricas ────────────────────────────────────────────────────
-def calcular_delta_e(img1: np.ndarray, img2: np.ndarray) -> float:
-    lab1 = rgb2lab(img1 / 255.0)
-    lab2 = rgb2lab(img2 / 255.0)
-    med1 = np.median(lab1.reshape(-1, 3), axis=0)
-    med2 = np.median(lab2.reshape(-1, 3), axis=0)
+def mediana_lab(img: np.ndarray) -> np.ndarray:
+    """Mediana del color en espacio CIELAB (se calcula una sola vez por imagen)."""
+    lab = rgb2lab(img / 255.0)
+    return np.median(lab.reshape(-1, 3), axis=0)
+
+def delta_e_medianas(med1: np.ndarray, med2: np.ndarray) -> float:
+    """ΔE CIEDE2000 entre dos colores medianos LAB."""
     return float(deltaE_ciede2000(med1.reshape(1, 1, 3), med2.reshape(1, 1, 3))[0, 0])
 
-def calcular_ssim(source: np.ndarray, norm: np.ndarray) -> float:
-    s_gray = np.mean(source, axis=2).astype(np.uint8)
-    n_gray = np.mean(norm,   axis=2).astype(np.uint8)
-    return float(structural_similarity(s_gray, n_gray, data_range=255))
+def a_gris(img: np.ndarray) -> np.ndarray:
+    return np.mean(img, axis=2).astype(np.uint8)
+
+def calcular_ssim(gris_fuente: np.ndarray, norm: np.ndarray) -> float:
+    return float(structural_similarity(gris_fuente, a_gris(norm), data_range=255))
+
+def elegir_destacados(metricas: dict, k: int = N_DESTACADOS):
+    """
+    Ranking multicriterio por suma de rangos (pesos iguales):
+        - ΔE CIEDE2000    → menor es mejor
+        - |1 − SSIM|      → más cercano a 1 es mejor
+        - Tiempo          → menor es mejor
+    Se ordena por la suma de rangos; los empates se desempatan por ΔE y luego
+    por SSIM. Devuelve (puntajes por algoritmo, conjunto de los k mejores).
+    """
+    nombres = list(metricas)
+    if not nombres:
+        return {}, set()
+    de = np.array([metricas[n]["delta_e"] for n in nombres])
+    ss = np.array([abs(1.0 - metricas[n]["ssim"]) for n in nombres])
+    tt = np.array([metricas[n]["tiempo"] for n in nombres])
+    puntaje = rankdata(de) + rankdata(ss) + rankdata(tt)
+    orden = sorted(range(len(nombres)), key=lambda i: (puntaje[i], de[i], ss[i]))
+    puntajes = {nombres[i]: float(puntaje[i]) for i in range(len(nombres))}
+    return puntajes, {nombres[i] for i in orden[:k]}
+
+
+# ── Utilidades de imagen ─────────────────────────────────────────────────────
+@st.cache_data(show_spinner=False, max_entries=8)
+def decodificar(datos: bytes) -> np.ndarray:
+    """Decodifica un archivo subido a RGB uint8 (cacheado: no se repite en cada rerun)."""
+    return np.array(Image.open(io.BytesIO(datos)).convert("RGB")).astype(np.uint8)
+
+def vista_previa(img: np.ndarray) -> np.ndarray:
+    """Reduce la imagen solo para mostrarla en pantalla (la descarga es full-res)."""
+    h, w = img.shape[:2]
+    escala = PREVIEW_MAX / max(h, w)
+    if escala >= 1:
+        return img
+    return np.array(Image.fromarray(img).resize(
+        (max(1, round(w * escala)), max(1, round(h * escala))), Image.LANCZOS
+    ))
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def vista_previa_subida(datos: bytes) -> np.ndarray:
+    return vista_previa(decodificar(datos))
 
 def img_a_bytes(img_array: np.ndarray) -> bytes:
+    # compress_level=1: PNG sin pérdida, mucho más rápido de codificar
     buf = io.BytesIO()
-    Image.fromarray(img_array).save(buf, format="PNG")
+    Image.fromarray(img_array).save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 def fmt_tiempo(segundos: float) -> str:
@@ -220,8 +289,121 @@ def cargar_scan():
     return StainNormalizerSCAN()
 
 
+# ── Procesamiento ────────────────────────────────────────────────────────────
+ALGORITMOS = ["Reinhard", "Vahadane", "ACD (Zheng)", "SCAN (Salvi)"]
+REFS = {
+    "Reinhard":    "tiatoolbox · transferencia LAB",
+    "Vahadane":    "wsi-normalizer · factorización NMF",
+    "ACD (Zheng)": "acd_zheng · η=0.4, γ=0.6 (tejido peniano)",
+    "SCAN (Salvi)":"scan_salvi · KMeans + proyección",
+}
+
+def ejecutar_normalizacion(fuente_rgb: np.ndarray, target_rgb: np.ndarray) -> dict:
+    """Ejecuta los 4 algoritmos y precalcula métricas, vistas previas y descargas."""
+    resultados  = {}
+    tiempos_alg = {}
+    errores     = {}
+
+    t_inicio_total = time.time()
+
+    # Reinhard
+    try:
+        norm_r = cargar_reinhard()
+        t0 = time.time()
+        norm_r.fit(target_rgb)
+        img_r = norm_r.transform(fuente_rgb.copy())
+        tiempos_alg["Reinhard"] = time.time() - t0
+        resultados["Reinhard"]  = np.clip(img_r, 0, 255).astype(np.uint8)
+    except Exception as e:
+        errores["Reinhard"] = str(e)
+
+    # Vahadane
+    try:
+        from wsi_normalizer import imread as wsi_imread, VahadaneNormalizer
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_f = os.path.join(tmpdir, "fuente.png")
+            ruta_t = os.path.join(tmpdir, "target.png")
+            Image.fromarray(fuente_rgb).save(ruta_f, compress_level=1)
+            Image.fromarray(target_rgb).save(ruta_t, compress_level=1)
+            norm_v = VahadaneNormalizer()
+            t0 = time.time()
+            norm_v.fit(wsi_imread(ruta_t))
+            img_v = np.clip(norm_v.transform(wsi_imread(ruta_f)), 0, 255).astype(np.uint8)
+            tiempos_alg["Vahadane"] = time.time() - t0
+            resultados["Vahadane"]  = img_v
+    except Exception as e:
+        errores["Vahadane"] = str(e)
+
+    # ACD (Zheng)
+    try:
+        norm_acd = cargar_acd()
+        t0 = time.time()
+        norm_acd.fit(target_rgb[np.newaxis, ...])
+        raw = norm_acd.transform(fuente_rgb[np.newaxis, ...])
+        img_acd = np.clip(raw[0], 0, 255).astype(np.uint8)
+        tiempos_alg["ACD (Zheng)"] = time.time() - t0
+        resultados["ACD (Zheng)"]  = img_acd
+    except Exception as e:
+        errores["ACD (Zheng)"] = str(e)
+
+    # SCAN (Salvi)
+    try:
+        norm_scan = cargar_scan()
+        t0 = time.time()
+        norm_scan.fit(target_rgb)
+        img_scan = norm_scan.transform(fuente_rgb.copy())
+        tiempos_alg["SCAN (Salvi)"] = time.time() - t0
+        resultados["SCAN (Salvi)"]  = img_scan
+    except Exception as e:
+        errores["SCAN (Salvi)"] = str(e)
+
+    t_total = time.time() - t_inicio_total
+
+    # ── Métricas: una sola vez por imagen ─────────────────────────────────────
+    med_target  = mediana_lab(target_rgb)
+    gris_fuente = a_gris(fuente_rgb)
+    delta_e_baseline = delta_e_medianas(mediana_lab(fuente_rgb), med_target)
+
+    metricas = {}
+    for nombre, img in resultados.items():
+        metricas[nombre] = {
+            "delta_e": delta_e_medianas(mediana_lab(img), med_target),
+            "ssim":    calcular_ssim(gris_fuente, img),
+            "tiempo":  tiempos_alg.get(nombre, 0.0),
+        }
+    puntajes, destacados = elegir_destacados(metricas)
+
+    # ── Vistas previas (reducidas) y archivos de descarga (full-res) ─────────
+    previews = {n: vista_previa(img) for n, img in resultados.items()}
+    archivos = {}
+    for nombre, img in resultados.items():
+        nombre_arch = (nombre.lower()
+                       .replace(" ", "_")
+                       .replace("(", "").replace(")", "")) + ".png"
+        archivos[nombre] = (nombre_arch, img_a_bytes(img))
+
+    buf_zip = io.BytesIO()
+    # ZIP_STORED: los PNG ya están comprimidos, volver a comprimir solo cuesta tiempo
+    with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_STORED) as zf:
+        zf.writestr("fuente_original.png", img_a_bytes(fuente_rgb))
+        for nombre_arch, datos in archivos.values():
+            zf.writestr(nombre_arch, datos)
+
+    return {
+        "t_total":          t_total,
+        "errores":          errores,
+        "metricas":         metricas,
+        "puntajes":         puntajes,
+        "destacados":       destacados,
+        "delta_e_baseline": delta_e_baseline,
+        "previews":         previews,
+        "archivos":         archivos,
+        "zip":              buf_zip.getvalue(),
+    }
+
+
 # ── Encabezado ───────────────────────────────────────────────────────────────
-st.markdown(f"""
+md(f"""
 <div style="
     background: {LILA};
     border-radius: 10px;
@@ -250,9 +432,9 @@ st.markdown(f"""
         </div>
     </div>
 </div>
-""", unsafe_allow_html=True)
+""")
 
-st.markdown(f"""
+md(f"""
 <div style="
     background: {LILA_DARK};
     color: rgba(255,255,255,0.88);
@@ -265,130 +447,84 @@ st.markdown(f"""
 ">
     Algoritmos: Reinhard &nbsp;·&nbsp; Vahadane &nbsp;·&nbsp; ACD Zheng (η=0.4, γ=0.6) &nbsp;·&nbsp; SCAN Salvi
 </div>
-""", unsafe_allow_html=True)
+""")
 
 
 # ── Sección 1: Cargar imágenes ────────────────────────────────────────────────
-st.markdown(stripe("① Cargar imágenes"), unsafe_allow_html=True)
-st.markdown(f"""
+md(stripe("① Cargar imágenes"))
+md(f"""
 <div style="background:{LILA_LIGHT}; border:1px solid {BORDER}; border-top:none;
             border-radius:0 0 8px 8px; padding:18px 18px 6px;">
 </div>
-""", unsafe_allow_html=True)
+""")
 
 col_izq, col_der = st.columns(2)
 
 with col_izq:
-    st.markdown(f"<div style='color:{LILA_DARK}; font-weight:700; font-size:0.95rem; margin-bottom:4px;'>🔬 Patch fuente</div>", unsafe_allow_html=True)
+    md(f"<div style='color:{LILA_DARK}; font-weight:700; font-size:0.95rem; margin-bottom:4px;'>🔬 Patch fuente</div>")
     st.caption("Imagen a normalizar (parche de lámina H&E)")
     upload_fuente = st.file_uploader(
         "fuente", type=["png", "jpg", "tif", "tiff"],
         key="fuente", label_visibility="collapsed"
     )
     if upload_fuente:
-        img_prev = np.array(Image.open(upload_fuente).convert("RGB"))
-        st.image(img_prev, caption="Patch fuente", use_container_width=True)
+        st.image(vista_previa_subida(upload_fuente.getvalue()),
+                 caption="Patch fuente", width="stretch", output_format="JPEG")
 
 with col_der:
-    st.markdown(f"<div style='color:{LILA_DARK}; font-weight:700; font-size:0.95rem; margin-bottom:4px;'>🎯 Patch referencia (target)</div>", unsafe_allow_html=True)
+    md(f"<div style='color:{LILA_DARK}; font-weight:700; font-size:0.95rem; margin-bottom:4px;'>🎯 Patch referencia (target)</div>")
     st.caption("Imagen hacia la cual se normalizará el color")
     upload_target = st.file_uploader(
         "target", type=["png", "jpg", "tif", "tiff"],
         key="target", label_visibility="collapsed"
     )
     if upload_target:
-        img_prev_t = np.array(Image.open(upload_target).convert("RGB"))
-        st.image(img_prev_t, caption="Patch de referencia", use_container_width=True)
+        st.image(vista_previa_subida(upload_target.getvalue()),
+                 caption="Patch de referencia", width="stretch", output_format="JPEG")
 
-st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+md("<div style='height:12px'></div>")
 
 # ── Botón normalizar ──────────────────────────────────────────────────────────
 _, btn_col, _ = st.columns([1, 2, 1])
 with btn_col:
     normalizar = st.button(
         "⚗️  Normalizar con los 4 algoritmos",
-        use_container_width=True,
+        width="stretch",
         type="primary",
     )
 
-# ── Procesamiento ─────────────────────────────────────────────────────────────
-if normalizar:
+# Identificador del par de imágenes cargado: si cambia, los resultados previos
+# dejan de mostrarse.
+firma_actual = (
+    (upload_fuente.file_id, upload_target.file_id)
+    if upload_fuente and upload_target else None
+)
 
-    if not upload_fuente or not upload_target:
+if normalizar:
+    if firma_actual is None:
         st.warning("⚠️  Cargá el patch fuente y el patch de referencia antes de normalizar.")
         st.stop()
 
-    fuente_rgb = np.array(Image.open(upload_fuente).convert("RGB")).astype(np.uint8)
-    target_rgb = np.array(Image.open(upload_target).convert("RGB")).astype(np.uint8)
-    fuente_acd = fuente_rgb[np.newaxis, ...]
-    target_acd = target_rgb[np.newaxis, ...]
+    fuente_rgb = decodificar(upload_fuente.getvalue())
+    target_rgb = decodificar(upload_target.getvalue())
 
-    delta_e_baseline = calcular_delta_e(fuente_rgb, target_rgb)
-    resultados   = {}
-    tiempos_alg  = {}
-    errores      = {}
-
-    # ── Spinner ───────────────────────────────────────────────────────────────
     with st.spinner("⏳  Ejecutando algoritmos de normalización… por favor esperá"):
+        st.session_state["resultado"] = ejecutar_normalizacion(fuente_rgb, target_rgb)
+        st.session_state["firma"]     = firma_actual
 
-        t_inicio_total = time.time()
+# Los resultados se guardan en session_state: así se mantienen en pantalla
+# cuando Streamlit vuelve a ejecutar el script (p. ej. al descargar).
+res = st.session_state.get("resultado")
+if res is not None and st.session_state.get("firma") == firma_actual:
 
-        # Reinhard
-        try:
-            norm_r = cargar_reinhard()
-            t0 = time.time()
-            norm_r.fit(target_rgb)
-            img_r = norm_r.transform(fuente_rgb.copy())
-            tiempos_alg["Reinhard"]  = time.time() - t0
-            resultados["Reinhard"]   = img_r
-        except Exception as e:
-            errores["Reinhard"] = str(e)
-
-        # Vahadane
-        try:
-            from wsi_normalizer import imread as wsi_imread, VahadaneNormalizer
-            import tempfile, os
-            with tempfile.TemporaryDirectory() as tmpdir:
-                ruta_f = os.path.join(tmpdir, "fuente.png")
-                ruta_t = os.path.join(tmpdir, "target.png")
-                Image.fromarray(fuente_rgb).save(ruta_f)
-                Image.fromarray(target_rgb).save(ruta_t)
-                norm_v = VahadaneNormalizer()
-                t0 = time.time()
-                norm_v.fit(wsi_imread(ruta_t))
-                img_v = np.clip(norm_v.transform(wsi_imread(ruta_f)), 0, 255).astype(np.uint8)
-                tiempos_alg["Vahadane"] = time.time() - t0
-                resultados["Vahadane"]  = img_v
-        except Exception as e:
-            errores["Vahadane"] = str(e)
-
-        # ACD (Zheng)
-        try:
-            norm_acd = cargar_acd()
-            t0 = time.time()
-            norm_acd.fit(target_acd)
-            raw = norm_acd.transform(fuente_acd)
-            img_acd = np.clip(raw[0], 0, 255).astype(np.uint8)
-            tiempos_alg["ACD (Zheng)"] = time.time() - t0
-            resultados["ACD (Zheng)"]  = img_acd
-        except Exception as e:
-            errores["ACD (Zheng)"] = str(e)
-
-        # SCAN (Salvi)
-        try:
-            norm_scan = cargar_scan()
-            t0 = time.time()
-            norm_scan.fit(target_rgb)
-            img_scan = norm_scan.transform(fuente_rgb.copy())
-            tiempos_alg["SCAN (Salvi)"] = time.time() - t0
-            resultados["SCAN (Salvi)"]  = img_scan
-        except Exception as e:
-            errores["SCAN (Salvi)"] = str(e)
-
-        t_total = time.time() - t_inicio_total
+    errores    = res["errores"]
+    metricas   = res["metricas"]
+    destacados = res["destacados"]
+    delta_e_baseline = res["delta_e_baseline"]
 
     # ── Banner: tiempo total ───────────────────────────────────────────────────
-    st.markdown(f"""
+    aviso_errores = (f"&nbsp;·&nbsp; ⚠ {len(errores)} con error" if errores else "")
+    md(f"""
     <div style="
         background: #edf7f0;
         border: 1.5px solid #66bb8a;
@@ -405,47 +541,39 @@ if normalizar:
                 Normalización completada
             </span>
             <span style="color:#2e7d50; font-size:0.88rem; margin-left:10px;">
-                Tiempo total: <strong>{fmt_tiempo(t_total)}</strong>
-                &nbsp;·&nbsp; {len(resultados)} algoritmos ejecutados con éxito
-                {"&nbsp;·&nbsp; ⚠ " + str(len(errores)) + " con error" if errores else ""}
+                Tiempo total: <strong>{fmt_tiempo(res["t_total"])}</strong>
+                &nbsp;·&nbsp; {len(metricas)} algoritmos ejecutados con éxito
+                {aviso_errores}
             </span>
         </div>
     </div>
-    """, unsafe_allow_html=True)
+    """)
 
     # ── Sección 2: Resultados ─────────────────────────────────────────────────
-    st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
-    st.markdown(stripe("② Imágenes normalizadas"), unsafe_allow_html=True)
-    st.markdown(f"""
+    md("<div style='height:6px'></div>")
+    md(stripe("② Imágenes normalizadas"))
+    md(f"""
     <div style="background:{BG2}; border:1px solid {BORDER}; border-top:none;
                 border-radius:0 0 8px 8px; padding:10px 14px 4px;">
         <span style="color:{MUTED}; font-size:0.8rem;">
             ΔE CIEDE2000 baseline (sin normalizar): <strong style="color:{FG};">{delta_e_baseline:.4f}</strong>
             &nbsp;— diferencia de color fuente vs referencia antes de procesar
+            &nbsp;·&nbsp; ⭐ = {N_DESTACADOS} mejores según menor ΔE, SSIM más cercano a 1 y menor tiempo
         </span>
     </div>
-    """, unsafe_allow_html=True)
+    """)
 
-    st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+    md("<div style='height:12px'></div>")
 
-    ALGORITMOS = ["Reinhard", "Vahadane", "ACD (Zheng)", "SCAN (Salvi)"]
-    REFS = {
-        "Reinhard":    "tiatoolbox · transferencia LAB",
-        "Vahadane":    "wsi-normalizer · factorización NMF",
-        "ACD (Zheng)": "acd_zheng · η=0.4, γ=0.6 (tejido peniano)",
-        "SCAN (Salvi)":"scan_salvi · KMeans + proyección",
-    }
     cols = st.columns(4)
-    imagenes_zip = {"fuente_original.png": img_a_bytes(fuente_rgb)}
-
     for col, nombre in zip(cols, ALGORITMOS):
         with col:
-            es_acd = nombre == "ACD (Zheng)"
-            header_bg = LILA_DARK if es_acd else LILA
-            star = " ⭐" if es_acd else ""
+            destacado = nombre in destacados
+            header_bg = LILA_DARK if destacado else LILA
+            star = " ⭐" if destacado else ""
 
             # Header de tarjeta
-            st.markdown(f"""
+            md(f"""
             <div style="
                 background: {header_bg};
                 border-radius: 8px 8px 0 0;
@@ -455,25 +583,24 @@ if normalizar:
                 <div style="color:white; font-weight:700; font-size:0.9rem;">{nombre}{star}</div>
                 <div style="color:rgba(255,255,255,0.72); font-size:0.68rem;">{REFS[nombre]}</div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
             if nombre in errores:
-                st.markdown(f"""
+                md(f"""
                 <div style="background:#fff0f0; border:1px solid #f8c8c8;
                             border-radius:0 0 8px 8px; padding:12px;
                             text-align:center; color:{RED_WARN}; font-size:0.8rem;">
-                    ⚠ Error:<br>{errores[nombre]}
+                    ⚠ Error:<br>{html.escape(errores[nombre])}
                 </div>
-                """, unsafe_allow_html=True)
+                """)
                 continue
 
-            img_norm = resultados[nombre]
-            delta_e  = calcular_delta_e(img_norm, target_rgb)
-            ssim_val = calcular_ssim(fuente_rgb, img_norm)
-            t_alg    = tiempos_alg.get(nombre, 0)
+            m        = metricas[nombre]
+            delta_e  = m["delta_e"]
+            ssim_val = m["ssim"]
 
-            # Imagen normalizada
-            st.image(img_norm, use_container_width=True)
+            # Imagen normalizada (vista previa reducida → carga rápida)
+            st.image(res["previews"][nombre], width="stretch", output_format="JPEG")
 
             # Colores de métricas
             mejora_de   = delta_e < delta_e_baseline
@@ -482,7 +609,7 @@ if normalizar:
             color_ssim  = VERDE if ssim_val >= 0.90 else (ORANGE if ssim_val >= 0.75 else RED_WARN)
 
             # Card de métricas
-            st.markdown(f"""
+            md(f"""
             <div style="
                 background: white;
                 border: 1px solid {BORDER};
@@ -517,73 +644,71 @@ if normalizar:
                     </div>
                 </div>
                 <div style="text-align:center; color:{VERDE}; font-size:0.72rem; font-weight:600;">
-                    ⏱ {fmt_tiempo(t_alg)}
+                    ⏱ {fmt_tiempo(m["tiempo"])}
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
-            # Botón descarga individual
-            nombre_arch = (nombre.lower()
-                           .replace(" ", "_")
-                           .replace("(", "").replace(")", "")) + ".png"
-            bytes_img = img_a_bytes(img_norm)
-            imagenes_zip[nombre_arch] = bytes_img
+            # Botón descarga individual (full-res, sin volver a ejecutar el script)
+            nombre_arch, bytes_img = res["archivos"][nombre]
             st.download_button(
                 label="⬇ Descargar imagen",
                 data=bytes_img,
                 file_name=f"normalizado_{nombre_arch}",
                 mime="image/png",
                 key=f"dl_{nombre}",
-                use_container_width=True,
+                width="stretch",
+                on_click="ignore",
             )
 
-    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
+    md("<div style='height:16px'></div>")
 
     # ── Sección 3: Tabla comparativa ─────────────────────────────────────────
-    st.markdown(stripe("③ Tabla comparativa de métricas"), unsafe_allow_html=True)
-    st.markdown(f"""
+    md(stripe("③ Tabla comparativa de métricas"))
+    md(f"""
     <div style="background:white; border:1px solid {BORDER}; border-top:none;
                 border-radius:0 0 8px 8px; padding:4px 0;">
     </div>
-    """, unsafe_allow_html=True)
+    """)
 
     filas = [{"Algoritmo": "Baseline (sin normalizar)",
               "ΔE CIEDE2000": f"{delta_e_baseline:.4f}",
-              "SSIM": "—", "Tiempo": "—"}]
+              "SSIM": "—", "Tiempo": "—", "Puntaje": "—"}]
     for nombre in ALGORITMOS:
-        if nombre in resultados:
-            img_n = resultados[nombre]
+        if nombre in metricas:
+            m = metricas[nombre]
             filas.append({
-                "Algoritmo":    nombre,
-                "ΔE CIEDE2000": f"{calcular_delta_e(img_n, target_rgb):.4f}",
-                "SSIM":         f"{calcular_ssim(fuente_rgb, img_n):.4f}",
-                "Tiempo":       fmt_tiempo(tiempos_alg.get(nombre, 0)),
+                "Algoritmo":    nombre + (" ⭐" if nombre in destacados else ""),
+                "ΔE CIEDE2000": f"{m['delta_e']:.4f}",
+                "SSIM":         f"{m['ssim']:.4f}",
+                "Tiempo":       fmt_tiempo(m["tiempo"]),
+                "Puntaje":      f"{res['puntajes'][nombre]:g}",
             })
         else:
             filas.append({"Algoritmo": nombre, "ΔE CIEDE2000": "ERROR",
-                          "SSIM": "ERROR", "Tiempo": "—"})
+                          "SSIM": "ERROR", "Tiempo": "—", "Puntaje": "—"})
     st.table(filas)
+    st.caption(
+        "Puntaje = suma de rangos en ΔE (menor), |1 − SSIM| (menor) y tiempo (menor); "
+        "cuanto más bajo, mejor. Empates: se prioriza menor ΔE y luego SSIM. "
+        f"Los {N_DESTACADOS} de menor puntaje llevan ⭐."
+    )
 
     # ── ZIP ───────────────────────────────────────────────────────────────────
-    buf_zip = io.BytesIO()
-    with zipfile.ZipFile(buf_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for arch, datos in imagenes_zip.items():
-            zf.writestr(arch, datos)
-    buf_zip.seek(0)
-
     _, zip_col, _ = st.columns([1, 2, 1])
     with zip_col:
         st.download_button(
             label="📦 Descargar todas las imágenes (.zip)",
-            data=buf_zip.getvalue(),
+            data=res["zip"],
             file_name="normalizadas_HE.zip",
             mime="application/zip",
-            use_container_width=True,
+            width="stretch",
+            on_click="ignore",
         )
 
 # ── Pie de página ─────────────────────────────────────────────────────────────
-st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
-st.markdown(f"""
+md("<div style='height:24px'></div>")
+md(f"""
 <div style="
     border-top: 1px solid {BORDER};
     padding-top: 12px;
@@ -595,4 +720,4 @@ st.markdown(f"""
     Algoritmos: Reinhard &nbsp;·&nbsp; Vahadane &nbsp;·&nbsp;
     ACD (Zheng et al. 2019) &nbsp;·&nbsp; SCAN (Salvi et al. 2020)
 </div>
-""", unsafe_allow_html=True)
+""")
